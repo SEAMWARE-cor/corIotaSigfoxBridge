@@ -19,11 +19,11 @@
 //
 // A Sigfox payload format, its data decoded and encoded - see header.
 //
-#include <math.h>                                     // floor
+#include <math.h>                                     // floor, isfinite, ldexp
 #include <stdbool.h>                                  // bool
 #include <stdint.h>                                   // uint64_t, int64_t
 #include <stdio.h>                                    // snprintf
-#include <stdlib.h>                                   // strtol
+#include <stdlib.h>                                   // strtol, strtod
 #include <string.h>                                   // strcmp, strchr, strlen, memcpy, memset
 
 #include "corAlloc/CorAlloc.h"                        // CorAlloc
@@ -43,8 +43,9 @@ static bool fieldParse(char* text, SigfoxField* fP, const SigfoxField* prevP, ch
 {
   char* partV[5] = { NULL };
   int   parts    = 0;
+  char* s        = text;                              // what is after the last part taken; NULL: nothing
 
-  for (char* s = text; (s != NULL) && (parts < 5); )
+  while ((s != NULL) && (parts < 5))
   {
     partV[parts++] = s;
     s = strchr(s, ':');
@@ -52,7 +53,7 @@ static bool fieldParse(char* text, SigfoxField* fP, const SigfoxField* prevP, ch
       *s++ = 0;
   }
 
-  if ((parts < 4) || (partV[0][0] == 0))
+  if ((parts < 4) || (s != NULL) || (partV[0][0] == 0))
   {
     snprintf(why, whyLen, "'%s' is not <name>:<byte index>:<type>:<arguments>", text);
     return false;
@@ -324,20 +325,25 @@ static void bitsWrite(const SigfoxField* fP, uint64_t v, unsigned char* frame)
 
 // -----------------------------------------------------------------------------
 //
-// float32Shortest - a float as the double of its shortest decimal: 21.3, not 21.299999237060547
+// float32Shortest - a float as the double of its shortest decimal: 21.3, not 21.299999237060547. 9 digits are every float's
 //
 static double float32Shortest(float f)
 {
-  char buf[32];
+  char   buf[32];
+  double d = f;
 
-  for (int digits = 6; digits < 9; digits++)
+  if (isfinite(f) == 0)
+    return f;
+
+  for (int digits = 6; digits <= 9; digits++)
   {
     snprintf(buf, sizeof(buf), "%.*g", digits, f);
-    if ((float) strtod(buf, NULL) == f)
-      return strtod(buf, NULL);
+    d = strtod(buf, NULL);
+    if ((float) d == f)
+      break;
   }
 
-  return f;
+  return d;
 }
 
 
@@ -346,7 +352,7 @@ static double float32Shortest(float f)
 //
 // sigfoxDecode -
 //
-void sigfoxDecode(CorAlloc* kaP, const SigfoxFormat* formatP, const unsigned char* data, int len, CorNode* recordP)
+bool sigfoxDecode(CorAlloc* kaP, const SigfoxFormat* formatP, const unsigned char* data, int len, CorNode* recordP)
 {
   for (int ix = 0; ix < formatP->fields; ix++)
   {
@@ -407,7 +413,7 @@ void sigfoxDecode(CorAlloc* kaP, const SigfoxFormat* formatP, const unsigned cha
         char* s = corAlloc(kaP, fP->size + 1);
 
         if (s == NULL)
-          return;
+          return false;
 
         int n = 0;
 
@@ -420,9 +426,13 @@ void sigfoxDecode(CorAlloc* kaP, const SigfoxFormat* formatP, const unsigned cha
       break;
     }
 
-    if (valueP != NULL)
-      corTreeChildAdd(recordP, valueP);
+    if (valueP == NULL)
+      return false;
+
+    corTreeChildAdd(recordP, valueP);
   }
+
+  return true;
 }
 
 
@@ -492,6 +502,9 @@ const char* sigfoxEncode(const SigfoxFormat* formatP, const char* name, CorNode*
     {
       float    f = (float) d;
       uint32_t u;
+
+      if (isfinite(f) == 0)
+        return "out of the field's range";
 
       memcpy(&u, &f, 4);
       bitsWrite(fP, u, frame);
