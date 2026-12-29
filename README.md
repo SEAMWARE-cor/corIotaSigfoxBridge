@@ -110,8 +110,15 @@ The provisioning API (a DataChannel comes from the configuration file), iotagent
 JavaScript decoder), fields of fewer than 8 bits, a form-encoded POST, the backend's service callbacks
 (status, error, geolocation as their own kinds), HTTPS on the southbound port.
 
-## Build and test
+## Testing
 
-    make && make test          # no transport library; the tests run curl and python3
+    make                 # no transport library
+    make unit            # the unit tests: no broker - test/unitTests/, one file per source file
+    make unit-san        # ... under the address and undefined-behaviour sanitizers
+    make unit-valgrind   # ... under valgrind
+    make test            # the functional tests: a broker with this plugin; curl and python3
+    make coverage        # both, and the lines of each source file that they ran
 
-The tests play the Sigfox backend with curl on the southbound port 17432.
+The unit tests register and drive the plugin as the broker does, with corBridge's `bridgeTestBroker` on the
+broker's side, which hands it the callbacks as well; the formats are checked with the examples of the Sigfox
+backend's documentation. The functional tests play the Sigfox backend with curl, on the southbound port 17432.

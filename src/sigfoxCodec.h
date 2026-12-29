@@ -101,9 +101,9 @@ extern void sigfoxHexEncode(const unsigned char* bytes, int len, char* hex);
 // -----------------------------------------------------------------------------
 //
 // sigfoxDecode - the fields of 'data' as members of the object 'recordP', each named by its field; a field
-// the data is too short for is left out (the Sigfox backend leaves it out as well)
+// the data is too short for is left out (the Sigfox backend leaves it out as well); false: out of memory
 //
-extern void sigfoxDecode(CorAlloc* kaP, const SigfoxFormat* formatP, const unsigned char* data, int len, CorNode* recordP);
+extern bool sigfoxDecode(CorAlloc* kaP, const SigfoxFormat* formatP, const unsigned char* data, int len, CorNode* recordP);
 
 
 

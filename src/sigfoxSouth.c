@@ -167,37 +167,30 @@ static Endpoint* endpointFind(const char* path, const char* device)
 
 // -----------------------------------------------------------------------------
 //
-// downlinkTake - a device's queued downlink, unlinked; NULL: none. Under the mutex
+// downlinkFind - where a device's queued downlink is linked; *result NULL: none. Under the mutex
 //
-static Downlink* downlinkTake(const char* device)
+static Downlink** downlinkFind(const char* device)
 {
-  for (Downlink** dPP = &downlinkList; *dPP != NULL; dPP = &(*dPP)->next)
-  {
-    if (strcasecmp((*dPP)->device, device) == 0)
-    {
-      Downlink* dP = *dPP;
+  Downlink** dPP = &downlinkList;
 
-      *dPP = dP->next;
-      downlinkCount -= 1;
-      return dP;
-    }
-  }
+  while ((*dPP != NULL) && (strcasecmp((*dPP)->device, device) != 0))
+    dPP = &(*dPP)->next;
 
-  return NULL;
+  return dPP;
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// timeOf - the callback's {time}, seconds since the epoch, as nanoseconds; 0: none (the broker's clock)
+// timeOf - the callback's {time}, seconds since the epoch, as nanoseconds; 0: none, or not one (the broker's clock)
 //
 static int64_t timeOf(const char* s)
 {
   char*     rest;
   long long t = (s != NULL) ? strtoll(s, &rest, 10) : 0;
 
-  if ((s == NULL) || (s[0] == 0) || (*rest != 0) || (t <= 0))
+  if ((s == NULL) || (s[0] == 0) || (*rest != 0) || (t <= 0) || (t > INT64_MAX / 1000000000LL))
     return 0;
 
   return (int64_t) t * 1000000000LL;
@@ -226,6 +219,9 @@ static int serve(const BridgeHttpRequest* reqP, char** bodyP, const char** conte
 
   if ((path[0] == 0) || (strchr(path, '/') != NULL))
     return error(bodyP, 404, "NOT_FOUND", "a callback's path is /<name> - /update for iotagent-sigfox's");
+
+  if (reqP->bodyTooBig)
+    return error(bodyP, 413, "PAYLOAD_TOO_LARGE", "the callback is over 1 MB");
 
   CorAlloc ka;
   CorJson  cj;
@@ -354,14 +350,13 @@ static int serve(const BridgeHttpRequest* reqP, char** bodyP, const char** conte
   const char* t       = NULL;
   char        tBuf[32];
 
-  if (recordP == NULL)
+  if ((recordP == NULL) || ((mapped == true) && (sigfoxDecode(&ka, &up, frame, frameLen, recordP) == false)))
   {
     corAllocBufferReset(&ka, false);
     return error(bodyP, 500, "INTERNAL_ERROR", "out of memory");
   }
 
-  if (mapped)
-    sigfoxDecode(&ka, &up, frame, frameLen, recordP);
+  bool whole = true;                                  // false: no memory for all of the record
 
   corTreeChildAdd(recordP, corTreeString(&ka, "@deviceId", device));
   corTreeChildAdd(recordP, corTreeString(&ka, "@data", data));
@@ -370,14 +365,17 @@ static int serve(const BridgeHttpRequest* reqP, char** bodyP, const char** conte
   {
     for (CorNode* memberP = bodyTreeP->value.head; memberP != NULL; memberP = memberP->next)
     {
-      if ((strcmp(memberP->name, idName) == 0) || (strcmp(memberP->name, "data") == 0))
-        continue;
+      if ((strcmp(memberP->name, idName) == 0) || (strcmp(memberP->name, "data") == 0) || (strcmp(memberP->name, "deviceId") == 0))
+        continue;                                     // @deviceId and @data are there: one of each
 
       CorNode* copyP = corTreeClone(&ka, memberP);
       char*    name  = corAlloc(&ka, strlen(memberP->name) + 2);
 
       if ((copyP == NULL) || (name == NULL))
-        continue;
+      {
+        whole = false;
+        break;
+      }
 
       snprintf(name, strlen(memberP->name) + 2, "@%s", memberP->name);
       copyP->name = name;
@@ -409,7 +407,10 @@ static int serve(const BridgeHttpRequest* reqP, char** bodyP, const char** conte
       char* name = corAlloc(&ka, strlen(variableV[ix]) + 2);
 
       if (name == NULL)
-        continue;
+      {
+        whole = false;
+        break;
+      }
 
       snprintf(name, strlen(variableV[ix]) + 2, "@%s", variableV[ix]);
       corTreeChildAdd(recordP, corTreeString(&ka, name, v));
@@ -419,21 +420,24 @@ static int serve(const BridgeHttpRequest* reqP, char** bodyP, const char** conte
     t   = reqP->param(reqP, "time");
   }
 
-  int   size = corJsonFastRenderSize(recordP);
-  char* json = malloc(size + 1);
+  char* json = (whole == true) ? malloc(corJsonFastRenderSize(recordP) + 1) : NULL;
 
-  if (json != NULL)
+  if (json == NULL)
   {
-    corJsonFastRender(recordP, json);
-
-    int r = brokerP->sampleIn("iotasigfox", endpoint, json, timeOf(t));
-
-    COR_V("iotasigfox: record on %s (%d): %s", endpoint, r, json);
-    free(json);
+    COR_E("iotasigfox: a callback on /%s lost - out of memory", path);
+    corAllocBufferReset(&ka, false);
+    return error(bodyP, 500, "INTERNAL_ERROR", "out of memory");
   }
 
+  corJsonFastRender(recordP, json);
+
+  int r = brokerP->sampleIn("iotasigfox", endpoint, json, timeOf(t));
+
+  COR_V("iotasigfox: record on %s (%d): %s", endpoint, r, json);
+  free(json);
+
   //
-  // The answer - a bidirectional callback takes the device's queued downlink
+  // The answer - a bidirectional callback takes the device's queued downlink. It is no longer queued once it is in the answer
   //
   bool bidirectional = (ack != NULL) && (strcmp(ack, "true") == 0);
   int  status        = 200;
@@ -443,8 +447,9 @@ static int serve(const BridgeHttpRequest* reqP, char** bodyP, const char** conte
   else
   {
     pthread_mutex_lock(&mutex);
-    Downlink* dP = downlinkTake(device);
-    pthread_mutex_unlock(&mutex);
+
+    Downlink** dPP = downlinkFind(device);
+    Downlink*  dP  = *dPP;
 
     if (dP == NULL)
       status = reply(bodyP, 204, NULL);
@@ -455,12 +460,19 @@ static int serve(const BridgeHttpRequest* reqP, char** bodyP, const char** conte
 
       sigfoxHexEncode(dP->data, DOWNLINK_SIZE, hex);
       snprintf(body, sizeof(body), "{\"%s\":{\"downlinkData\":\"%s\"}}", device, hex);   // the device id: no '"' - Sigfox's is hex
-      COR_V("iotasigfox: the downlink of %s: %s", device, hex);
-
-      free(dP->device);
-      free(dP);
       status = reply(bodyP, 200, body);
+
+      if (status == 200)
+      {
+        COR_V("iotasigfox: the downlink of %s: %s", device, hex);
+        *dPP           = dP->next;
+        downlinkCount -= 1;
+        free(dP->device);
+        free(dP);
+      }
     }
+
+    pthread_mutex_unlock(&mutex);
   }
 
   corAllocBufferReset(&ka, false);
@@ -543,12 +555,12 @@ void sigfoxSouthClose(void)
 // -----------------------------------------------------------------------------
 //
 // infoRead - a DataChannel's channelInfo ([ { "key": ..., "value": ... } ]): "mapping" and "downlinkMapping"
-// into the endpoint; false: a key or a format refused
+// into the endpoint; BRIDGE_OK, BRIDGE_BAD_INPUT: a key or a format refused, BRIDGE_ERR: out of memory
 //
-static bool infoRead(const char* endpoint, const char* info, Endpoint* eP)
+static int infoRead(const char* endpoint, const char* info, Endpoint* eP)
 {
   if (info == NULL)
-    return true;
+    return BRIDGE_OK;
 
   CorAlloc ka;
   CorJson  cj;
@@ -557,7 +569,7 @@ static bool infoRead(const char* endpoint, const char* info, Endpoint* eP)
   bool     ok   = true;
 
   if (copy == NULL)
-    return false;
+    return BRIDGE_ERR;
 
   corAllocBufferInit(&ka, kaBuf, sizeof(kaBuf), 16 * 1024, NULL, "iotasigfox info");
   corJsonCreate(&cj, &ka);
@@ -601,7 +613,7 @@ static bool infoRead(const char* endpoint, const char* info, Endpoint* eP)
 
   corAllocBufferReset(&ka, false);
   free(copy);
-  return ok;
+  return (ok == true) ? BRIDGE_OK : BRIDGE_BAD_INPUT;
 }
 
 
@@ -634,15 +646,19 @@ int sigfoxEndpointAdd(const char* endpoint, const char* info)
   if (eP == NULL)
     return BRIDGE_ERR;
 
-  if (infoRead(endpoint, info, eP) == false)
-  {
-    free(eP);
-    return BRIDGE_BAD_INPUT;
-  }
+  int r = infoRead(endpoint, info, eP);
 
-  eP->endpoint = strdup(endpoint);
-  eP->path     = strdup(copy);
-  eP->device   = (device != NULL) ? strdup(device) : NULL;
+  if ((r == BRIDGE_OK) && (((eP->endpoint = strdup(endpoint)) == NULL) || ((eP->path = strdup(copy)) == NULL) ||
+                           ((device != NULL) && ((eP->device = strdup(device)) == NULL))))
+    r = BRIDGE_ERR;
+
+  if (r != BRIDGE_OK)
+  {
+    free(eP->endpoint);
+    free(eP->path);
+    free(eP);
+    return r;
+  }
 
   pthread_mutex_lock(&mutex);
   eP->next     = endpointList;
@@ -762,11 +778,8 @@ int sigfoxPublish(const char* endpoint, const char* json)
   {
     pthread_mutex_lock(&mutex);
 
-    Downlink*     dP = NULL;
+    Downlink*     dP                   = *downlinkFind(device);
     unsigned char frame[DOWNLINK_SIZE] = { 0 };
-
-    for (dP = downlinkList; (dP != NULL) && (strcasecmp(dP->device, device) != 0); dP = dP->next)
-      ;
 
     if (dP != NULL)
       memcpy(frame, dP->data, DOWNLINK_SIZE);
